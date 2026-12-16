@@ -75,11 +75,7 @@ def measure(bgr, mask, base, tip, cm_per_pixel, exclusion=None):
     for count in [3, 5]:
         bands = np.minimum((z * count).astype(int), count - 1)
         for j in range(count):
-            name = (
-                ["calyx", "middle", "apex"][j]
-                if count == 3
-                else "band5_" + str(j)
-            )
+            name = ["calyx", "middle", "apex"][j] if count == 3 else "band5_" + str(j)
             sel = bands == j
             good = sel & valid
             vals["C_" + name] = red[good].mean() if good.sum() >= 30 else np.nan

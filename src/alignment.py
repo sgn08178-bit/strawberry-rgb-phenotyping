@@ -1,102 +1,74 @@
-"""Align fitted trajectories at 10% RAF and summarize supported segments."""
-
-import csv
-import sys
-from pathlib import Path
+"""Separate alignment by fitted color from conditioning on fitted volume."""
 
 import numpy as np
-from scipy.special import expit
+import pandas as pd
 
-src = Path(__file__).resolve().parents[1] / "data"
-out = Path(sys.argv[1])
-
-
-def read(f):
-    with f.open(encoding="utf-8-sig") as h:
-        return list(csv.DictReader(h))
+from .inputs import save
 
 
-obs = read(src / "observations.csv")
-fits = read(src / "TableS2b_all_fruits.csv")
-
-
-def fun(p, t):
-    return 100 * p[0] * expit(p[1] * (t - p[2]))
-
-
-audit = []
-series = {}
-stats = []
-assert len(fits) == 20 and len(obs) == 1138
-for r in fits:
-    fid = r["fruit"]
-    rows = sorted(
-        [x for x in obs if x["fruit_display_id"] == fid], key=lambda x: x["timestamp"]
+def align_fruit(g, volume, color, k, rows, anchors):
+    t = g.elapsed_day.to_numpy()
+    if not color(t[0]) < 0.1 < color(t[-1]):
+        raise ValueError("The fitted 10% RAF crossing is outside this record")
+    day = k["t0"] - np.log(-np.log(0.1 / k["K"])) / k["rate"]
+    j = np.searchsorted(t, day)
+    gap = (t[j] - t[j - 1]) * 24
+    valid = gap <= 36 + 1e-8
+    fruit = g.fruit.iloc[0]
+    anchors.append(
+        dict(
+            fruit=fruit,
+            anchor_included=valid,
+            t10_day=day,
+            earlier_day=t[j - 1],
+            later_day=t[j],
+            gap_h=gap,
+            earlier_RAF_pct=g.observed_RAF_pct.iloc[j - 1],
+            later_RAF_pct=g.observed_RAF_pct.iloc[j],
+            relative_volume_at_t10_pct=float(volume(day)) if valid else np.nan,
+        )
     )
-    t, y, v = np.array(
-        [
-            [float(x[k]) for k in ["elapsed_day", "raw_raf", "raw_volume_approx_cm3"]]
-            for x in rows
-        ]
-    ).T
-    pr = np.array([float(r[k]) for k in ["RAF_K", "RAF_k", "RAF_t0"]])
-    pv = np.array([float(r[k]) for k in ["volume_K_cm3", "volume_k", "volume_t0"]])
-    t10 = pr[2] + np.log(0.1 / (pr[0] - 0.1)) / pr[1]
-    j = np.searchsorted(t, t10)
-    assert 0 < j < len(t) and abs(fun(pr, t10) - 10) < 1e-8
-    gap = round((t[j] - t[j - 1]) * 24)
-    keep = True
-    assert np.isclose(v.max(), float(r["observed_volume_max_cm3"]))
-    assert np.isclose(
-        np.sqrt(np.mean((y - fun(pr, t) / 100) ** 2)), float(r["RAF_RMSE_fraction"])
-    )
-    audit.append(
-        [
-            fid,
-            keep,
-            len(t),
-            t10,
-            rows[j - 1]["timestamp"],
-            rows[j]["timestamp"],
-            gap,
-            y[j - 1],
-            y[j],
-            fun(pv, t10) / v.max() if keep else "",
-            r["volume_boundary"],
-            r["RAF_K_boundary"],
-        ]
-    )
-    series[fid] = []
-    for ts in np.split(t, np.where(np.diff(t) > 1.500001)[0] + 1):
-        tt = np.linspace(ts.min(), ts.max(), max(2, int(100 * (ts.max() - ts.min()))))
-        series[fid].append((tt - t10, fun(pv, tt) / v.max(), fun(pr, tt)))
-assert len(series) == 20
-with (out / "alignment.csv").open("w", encoding="utf-8", newline="") as fp:
-    w = csv.writer(fp)
-    w.writerow(list(read(src / "TableS2c_alignment.csv")[0]))
-    for a in audit:
-        w.writerow(a + [a[6] <= 36])
+    # Preserve all actual visits in a dense grid, separately for each contiguous segment.
+    pieces = []
+    for _, group in g.groupby("segment"):
+        x = group.elapsed_day.to_numpy()
+        xs = np.unique(
+            np.r_[x, np.linspace(x[0], x[-1], int(np.ceil(70 * np.ptp(x))) + 1)]
+        )
+        pieces.append((xs, volume(xs), 100 * color(xs)))
+    for panel in ["3a", "3b", "3c"]:
+        for level in range(10, 101, 5) if panel == "3c" else range(-10, 8):
+            if panel == "3c":
+                hits = [
+                    np.interp(level, v, r)
+                    for x, v, r in pieces
+                    if len(x) > 1 and v.min() <= level <= v.max()
+                ]
+                if len(hits) > 1:
+                    raise ValueError("Ambiguous volume crossing across a gap")
+                value = hits[0] if hits else np.nan
+            else:
+                tx = day + level
+                available = valid and any(x[0] <= tx <= x[-1] for x, _, _ in pieces)
+                value = (
+                    float(volume(tx) if panel == "3a" else 100 * color(tx))
+                    if available
+                    else np.nan
+                )
+            rows.append([fruit, panel, level, value])
+    return t - day if valid else np.full(len(t), np.nan)
 
-# Do not interpolate across gaps longer than 36 hours.
-for k in range(3):
-    xx = np.arange(10, 101, 5) if k == 2 else np.arange(-10, 8)
-    allv = []
-    for fid, segs in series.items():
-        z = np.full(len(xx), np.nan)
-        for t, v, y in segs:
-            X, Y = [(t, v), (t, y), (v, y)][k]
-            ok = (xx >= X.min()) & (xx <= X.max())
-            z[ok] = np.interp(xx[ok], X, Y)
-        allv.append(z)
-    arr = np.array(allv)
-    n = np.isfinite(arr).sum(0)
-    lo, med, hi = np.nanpercentile(arr, [25, 50, 75], axis=0)
-    stats.extend([[k, x, m, *q] for x, m, q in zip(xx, n, zip(lo, med, hi))])
 
-with (out / "Fig3_summary.csv").open("w", encoding="utf-8", newline="") as fp:
-    w = csv.writer(fp)
-    w.writerow(
-        ["panel", "day_or_relative_volume_pct", "n_fruits", "Q1", "median", "Q3"]
+def summarize_aligned(rows, anchors, out):
+    ref = pd.DataFrame(rows, columns=["fruit", "panel", "level", "value_pct"])
+    summary = []
+    for (panel, x), group in ref.groupby(["panel", "level"]):
+        a = group.value_pct.dropna()
+        q = np.percentile(a, [25, 50, 75]) if len(a) >= 10 else [np.nan] * 3
+        summary.append([panel, x, len(a), *q])
+    save(ref, out / "alignment_values.csv")
+    save(pd.DataFrame(anchors), out / "alignment_times.csv")
+    save(
+        pd.DataFrame(summary, columns=["panel", "level", "n", "Q1", "median", "Q3"]),
+        out / "alignment_summary.csv",
     )
-    for k, *rest in stats:
-        w.writerow(["3" + "abc"[k], *rest])

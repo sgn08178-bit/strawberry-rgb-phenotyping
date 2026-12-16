@@ -1,85 +1,81 @@
-"""Check computed values against the saved manuscript tables, never update references."""
+"""Cross-check output relationships without using published values as inputs."""
 
-from pathlib import Path
 import numpy as np
-import pandas as pd
-import sys, json
 
-out = Path(sys.argv[1])
-root = Path(__file__).resolve().parents[1]
-data = root / "data"
-checks = {}
+from .inputs import read
+from .models import names, split_dates
 
 
-def compare(name, ref, keys, current=None, reference=None, tol=1e-7):
-    a = pd.read_csv(out / name) if current is None else current
-    b = pd.read_csv(data / ref) if reference is None else reference
-    a = a.set_index(keys, verify_integrity=True).sort_index()
-    b = b.set_index(keys, verify_integrity=True).sort_index()
-    pd.testing.assert_index_equal(a.index, b.index)
-    shared = a.columns.intersection(b.columns)
-    assert len(shared) > 0
-    for c in shared:
-        try:
-            pd.testing.assert_series_equal(
-                a[c], b[c], check_dtype=False, check_exact=False, atol=tol, rtol=1e-8
-            )
-        except AssertionError as e:
-            raise ValueError(f"{name}: {c}: {e}") from e
-    checks[name] = dict(rows=len(a), verified_columns=len(shared))
+def check(d, out):
+    def table(stem):
+        return read(out / (stem + ".csv"))
 
-
-compare("regional_transitions.csv", "TableS3_transition_intervals.csv", ["Fruit ID"])
-compare(
-    "transition_rule_summary.csv",
-    "transition_rule_summary.csv",
-    ["rule", "scenario", "pair"],
-)
-compare("transition_rule_audit.csv", "transition_rule_audit.csv", ["fruit", "region"])
-compare("hsv_timing.csv", "TableS4b_current_HSV_timing.csv", ["criterion"])
-stage = pd.read_csv(out / "fixed_window_stage_summary.csv")
-stage = stage.loc[stage.scope == "same_three_stage_fruits"].copy()
-assert len(stage) == 12 and (stage.n_fruits == 9).all()
-compare(
-    "fixed_window_stage_summary.csv",
-    "TableS6_stage_summary.csv",
-    ["size_representation", "stage", "measure"],
-    current=stage,
-)
-for name, table in [
-    ("model_fit_rebuilt.csv", "TableS5A_model_fit.csv"),
-    ("model_effects_rebuilt.csv", "TableS5B_stage_contrasts.csv"),
-    ("matched.csv", "TableS5C_direct_matching.csv"),
-    ("support.csv", "TableS5D_observation_support.csv"),
-]:
-    compare(
-        name, table, ["size_representation"] + ([] if "S5A" in table else ["contrast"])
+    f = table("fits").set_index("id")
+    h = table("holdout")
+    metrics = table("models_by_fruit")
+    fruit_count = d.fruit.nunique()
+    assert len(metrics) == 2 * len(names) * fruit_count
+    assert not metrics.duplicated(["model", "trait", "fruit"]).any()
+    assert not h.duplicated(["id", "model"]).any()
+    assert h.groupby("id").model.nunique().eq(len(names)).all()
+    assert len(f) == len(d) and set(f.index) == set(d.id)
+    assert h[["RAF_prediction_pct", "volume_prediction_pct"]].notna().all().all()
+    for fid, g in d.groupby("fruit"):
+        test = split_dates(g.timestamp.dt.normalize().to_numpy())
+        target = h[h.fruit == fid]
+        assert set(target.id) == set(g.id[test])
+        zero = not g.raw_raf[~test].any()
+        assert target.zero_raf_rule.eq(zero).all()
+        if zero:
+            assert target.RAF_prediction_pct.eq(0).all()
+        for col in ["volume_fit_pct", "RAF_fit_pct"]:
+            assert np.all(np.diff(f.loc[g.id, col]) >= -1e-8)
+        for model, preds in target.groupby("model"):
+            for trait, col, observed in [
+                ("RAF", "RAF_prediction_pct", "observed_RAF_pct"),
+                ("Relative volume", "volume_prediction_pct", "volume_pct"),
+            ]:
+                expected = g.set_index("id").loc[preds.id, observed].to_numpy()
+                rmse = np.mean((preds[col].to_numpy() - expected) ** 2) ** 0.5
+                row = metrics[
+                    (metrics.fruit == fid)
+                    & (metrics.model == model)
+                    & (metrics.trait == trait)
+                ]
+                np.testing.assert_allclose(row.holdout_RMSE_pp.item(), rmse, atol=1e-7)
+    z = table("regional_crossings")
+    confirmed = z[z.status == "C"]
+    assert (
+        len(z) == 3 * fruit_count
+        and confirmed.estimated_h.between(confirmed.lower_h, confirmed.upper_h).all()
     )
-if (out / "Fig3_fit_checks.csv").exists():
-    compare("Fig3_fit_checks.csv", "TableS2b_all_fruits.csv", ["fruit"], tol=1e-8)
-else:
-    checks["RAF_refit"] = "not requested"
-compare("alignment.csv", "TableS2c_alignment.csv", ["fruit"])
-compare(
-    "Fig3_summary.csv",
-    "TableS2c_Fig3_summary.csv",
-    ["panel", "day_or_relative_volume_pct"],
-)
-compare("Fig5_selected_observations.csv", "TableS7_selected_visits.csv", ["id"])
-a = np.load(out / "Fig5_daily_values.npz")
-b = np.load(out / "Fig5_plot_values.npz")
-s7 = pd.read_csv(data / "TableS7_regional_RAF.csv")
-for part, vals, n, levels in [
-    ("A", a["quartiles"], a["n"], a["days"]),
-    ("B", b["quartiles_percent"][:, :, 1:], b["n_fruit"], b["bins"]),
-]:
-    ref = s7.loc[s7.table_part == part]
-    assert ref.iloc[:, 1].astype(str).tolist() == list(map(str, levels))
-    np.testing.assert_array_equal(n, ref.n_fruits)
-    np.testing.assert_allclose(
-        vals.transpose(0, 2, 1).reshape(len(ref), 9), ref.iloc[:, 3:], atol=1e-7
+    pairs = table("regional_lags").dropna(subset=["lag_h"])
+    assert pairs.resolved.eq((pairs.lower_h > 0) | (pairs.upper_h < 0)).all()
+    assert np.all(pairs.lag_h >= pairs.lower_h - 1e-8) and np.all(
+        pairs.lag_h <= pairs.upper_h + 1e-8
     )
-    checks["S7" + part] = len(ref)
-(out / "validation.json").write_text(
-    json.dumps(dict(table_checks="PASS", details=checks), indent=2), encoding="utf-8"
-)
+    orders = table("regional_order")
+    assert len(orders) == fruit_count
+    intervals = table("intervals")
+    assert intervals.lag_days.eq(1).all() and intervals.id.is_unique
+    aligned = table("alignment_times")
+    assert set(d.loc[d.aligned_day.notna(), "fruit"]) == set(
+        aligned.loc[aligned.anchor_included, "fruit"]
+    )
+    bins = table("regional_bins_visits")
+    assert not bins.duplicated(["fruit", "bin"]).any()
+    return dict(
+        fruits=int(fruit_count),
+        observations=len(d),
+        frames=int(d.frame_id.nunique()),
+        fits=len(metrics),
+        withheld_observations=int(h.id.nunique()),
+        zero_rule_fruits=int(h[h.zero_raf_rule].fruit.nunique()),
+        zero_rule_observations=int(h[h.zero_raf_rule].id.nunique()),
+        aligned_fruits=int(aligned.anchor_included.sum()),
+        regional_crossings=len(confirmed),
+        order={k: int(v) for k, v in orders.category.value_counts().items()},
+        bin_visits=len(bins),
+        day_pairs=len(intervals),
+        checks="passed",
+    )

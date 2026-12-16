@@ -1,221 +1,272 @@
-from pathlib import Path
-import csv, statistics as st, numpy as np, sys
-from datetime import datetime as dt, timedelta
-from collections import Counter
+"""Estimate regional transitions from observed intervals independently of model fitting."""
 
-data = Path(__file__).resolve().parents[1] / "data"
-out = Path(sys.argv[1])
+import numpy as np
+import pandas as pd
 
+from .inputs import ZONES, read, save
 
-def read(path):
-    with path.open(encoding="utf-8-sig") as f:
-        return list(csv.DictReader(f))
+PAIRS = [(0, 1), (1, 2), (0, 2)]
 
 
-def save(name, rows):
-    with (out / name).open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
-
-
-raw = read(data / "hsv.csv")
-obs = read(data / "observations.csv")
-F = sorted({r["fruit_display_id"] for r in obs})
-Z = ["Apex", "Middle", "Calyx"]
-P = [(0, 1), (1, 2), (0, 2)]
-assert len(F) == len(set(F)) == 20 and len(obs) == 1138
-
-
-def group(rows):
-    d = {f: [] for f in F}
-    for r in rows:
-        d[r["fruit_display_id"]].append(r)
-    for v in d.values():
-        v.sort(key=lambda r: r["timestamp"])
-    return d
-
-
-R = group(obs)
-V = {
-    h: group([r for r in raw if r["criterion"] == h])
-    for h in ["reference", "strict", "loose"]
-}
-for f in F:
-    for h, g in V.items():
-        assert [x["timestamp"] for x in g[f]] == [x["timestamp"] for x in R[f]]
-    for r, s in zip(V["reference"][f], R[f]):
-        for z in Z:
-            assert abs(float(r["C_" + z.lower()]) - float(s["C_" + z.lower()])) < 1e-9
-V.update(
-    {
-        h: group([r for r in obs if test(r)])
-        for h, test in [
-            ("09_only", lambda r: int(r["hour"]) == 9),
-            ("14_only", lambda r: int(r["hour"]) == 14),
-            (
-                "exclude_known_occlusion",
-                lambda r: r["occlusion_reviewed"].lower() != "true",
-            ),
-            ("unexcluded_component", lambda r: True),
-        ]
-    }
-)
-
-
-def measure(g, z, rule, variant):
-    col = (
-        "C_" + z.lower() + ("_unexcluded" if variant == "unexcluded_component" else "")
+def region(d, z, mode="B"):
+    """The confirming pair is at most 36 h apart. The crossing interval may be longer."""
+    if mode not in {"A", "B"}:
+        raise ValueError("Unknown upper-bound rule")
+    pos = d["n_" + z].ge(30) & d["C_" + z].notna()
+    a = d.loc[pos]
+    tm = a.timestamp.to_numpy()
+    hour = np.array((tm - np.datetime64(d.timestamp.iloc[0])) / np.timedelta64(1, "h"))
+    vals = a["C_" + z].to_numpy()
+    above = vals >= 0.50
+    rec = dict(
+        fruit=d.fruit.iloc[0],
+        region=z,
+        first=d.timestamp.iloc[0],
+        valid=len(a),
+        lower_h=np.nan,
+        upper_h=np.nan,
+        estimated_h=np.nan,
+        lower_time=pd.NaT,
+        upper_time=pd.NaT,
+        estimate_time=pd.NaT,
+        confirmed_at=pd.NaT,
+        pair_start=pd.NaT,
     )
-    t, v = zip(
-        *[
-            (dt.fromisoformat(r["timestamp"]), float(r[col]))
-            for r in g
-            if r[col] not in ("", "NA", "nan") and int(r["n_" + z.lower()]) >= 30
-        ]
-    )
-    assert len(v) >= 6 and v[0] < 0.5 and len(set(t)) == len(t)
-    pair = next(
-        (
-            i
-            for i in range(len(t) - 1)
-            if min(v[i : i + 2]) >= 0.5 and t[i + 1] - t[i] <= timedelta(hours=36)
-        ),
-        None,
-    )
-    if pair is None:
-        return (
-            "unconfirmed crossing" if max(v) >= 0.5 else "threshold not reached",
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-    # The confirmation pair is common to A and B. A subthreshold observation resets the run.
-    lo = max(j for j in range(pair) if v[j] < 0.5)
-    hi = pair if rule == "A" else lo + 1
-    assert v[lo] < 0.5 <= min(v[hi : pair + 2])
-    origin = dt.fromisoformat(g[0]["timestamp"])
-    h = lambda k: (t[k] - origin).total_seconds() / 3600
-    u = h(lo) + (0.5 - v[lo]) * (h(hi) - h(lo)) / (v[hi] - v[lo])
-    return ("confirmed", h(lo), h(hi), u, str(t[pair]), str(t[pair + 1]))
+    if len(a) < 6:
+        rec["status"] = "I"
+    elif above[0]:
+        rec["status"] = "L"
+    elif not above.any():
+        rec["status"] = "NR"
+    else:
+        hits = np.where(above[1:] & above[:-1] & (np.diff(hour) <= 36.0 + 1.0e-10))[0]
+        if not len(hits):
+            rec["status"] = "U"
+        else:
+            i = hits[0]
+            lo = np.where(~above[:i])[0][-1]
+            hi = lo + 1 if mode == "B" else i
+            t = hour[lo] + (0.5 - vals[lo]) * (hour[hi] - hour[lo]) / (
+                vals[hi] - vals[lo]
+            )
+            assert np.all(above[hi : i + 2]) and hour[lo] <= t <= hour[hi]
+            rec.update(
+                status="C",
+                lower_h=hour[lo],
+                upper_h=hour[hi],
+                estimated_h=t,
+                lower_time=tm[lo],
+                upper_time=tm[hi],
+                estimate_time=rec["first"] + pd.Timedelta(hours=t),
+                confirmed_at=tm[i + 1],
+                pair_start=tm[i],
+            )
+    return rec
 
 
-def order(x):
-    if any(t[1] is None for t in x):
-        return "uncertain"
-    if any(x[j][2] < x[i][1] for i, j in P):
-        return "opposite_or_mixed"
-    am, mc, ac = [x[i][2] < x[j][1] for i, j in P]
-    return (
-        "clear_order"
-        if am and mc
-        else "partial_order"
-        if ac and (am or mc)
-        else "uncertain"
-    )
-
-
-def lag(x, i, j):
-    a, b = x[i], x[j]
-    if a[1] is None or b[1] is None:
-        return None
-    return b[1] - a[2], b[2] - a[1], b[3] - a[3]
-
-
-D = {}
-summary = []
-audit = []
-for rule in ["A", "B"]:
-    for h, g in V.items():
-        d = D[rule, h] = {f: [measure(g[f], z, rule, h) for z in Z] for f in F}
-        c = Counter(map(order, d.values()))
-        for i, j in P:
-            a = np.array([lag(x, i, j) for x in d.values() if lag(x, i, j) != None])
-            summary.append(
+def summarize(d, setting):
+    orders = []
+    zones = []
+    differences = []
+    for f, g in d.groupby("fruit"):
+        g = g.sort_values("timestamp")
+        x = [region(g, z, "A" if setting == "pair_start" else "B") for z in ZONES]
+        zones.extend(x)
+        sep = []
+        for i, j in PAIRS:
+            first, second = x[i], x[j]
+            lo = second["lower_h"] - first["upper_h"]
+            hi = second["upper_h"] - first["lower_h"]
+            lag = second["estimated_h"] - first["estimated_h"]
+            flag = (
+                "unavailable"
+                if np.isnan(lag)
+                else "first earlier"
+                if lo > 0
+                else "second earlier"
+                if hi < 0
+                else "touching"
+                if lo == 0 or hi == 0
+                else "overlap"
+            )
+            if np.isfinite(lag):
+                assert lo - 1e-8 <= lag <= hi + 1e-8
+            differences.append(
                 dict(
-                    rule=rule,
-                    scenario=h,
-                    pair=Z[i] + " to " + Z[j],
-                    full=c["clear_order"],
-                    partial=c["partial_order"],
-                    uncertain=c["uncertain"],
-                    n=len(a),
-                    separated=int(sum(a[:, 0] > 0)),
-                    Q1_h=np.percentile(a[:, 2], 25),
-                    median_h=st.median(a[:, 2]),
-                    Q3_h=np.percentile(a[:, 2], 75),
-                    median_lower_h=st.median(a[:, 0]),
-                    median_upper_h=st.median(a[:, 1]),
+                    fruit=f,
+                    pair=ZONES[i][0].upper() + "-" + ZONES[j][0].upper(),
+                    lower_h=lo,
+                    upper_h=hi,
+                    lag_h=lag,
+                    status=flag,
+                    resolved=lo > 0 or hi < 0,
                 )
             )
-        if h == "reference":
-            print(rule, summary[-3:])
-A = D["A", "reference"]
-B = D["B", "reference"]
-assert all(order(A[f]) == order(B[f]) for f in F)
-
-# Create independent regional estimates from observations, not archived Table S3 values.
-rows = []
-for f in F:
-    origin = dt.fromisoformat(R[f][0]["timestamp"])
-    row = {"Fruit ID": f, "Sequence classification": order(B[f])}
-    for z, a, b in zip(Z, A[f], B[f]):
-        audit.append(
+            sep.append(flag)
+        a, m, c = sep
+        category = "uncertain"
+        if "unavailable" not in sep:
+            if "second earlier" in sep:
+                category = "opposite_or_mixed"
+            elif a == m == "first earlier":
+                category = "clear_order"
+            elif c == "first earlier" and "first earlier" in (a, m):
+                category = "partial_order"
+        orders.append(
             dict(
                 fruit=f,
-                region=z,
-                status=a[0],
-                A_upper_h=a[2],
-                B_upper_h=b[2],
-                A_time_h=a[3],
-                B_time_h=b[3],
-                change_h=b[3] - a[3] if a[3] != None else "",
-                pair_start=b[4],
-                pair_end=b[5],
+                apex=x[0]["status"],
+                middle=x[1]["status"],
+                calyx=x[2]["status"],
+                category=category,
+                all_three="unavailable" not in sep,
             )
         )
-        row[z + " status"] = b[0]
-        for suffix, h in zip([" below observation", " above observation"], b[1:3]):
-            row[z + suffix] = (
-                str(origin + timedelta(hours=h)) if h is not None else "NA"
-            )
-        row[z + " interpolated estimate day"] = b[3] / 24 if b[3] != None else "NA"
-        row[z + " confirmation pair start"] = b[4] or "NA"
-        row[z + " confirmation pair end"] = b[5] or "NA"
-    for i, j in P:
-        vals = lag(B[f], i, j)
-        for suffix, v in zip(
-            [" observed lower h", " observed upper h", " interpolated estimate h"],
-            vals or ["NA"] * 3,
-        ):
-            row["DeltaT_" + Z[i][0] + "-" + Z[j][0] + suffix] = v
-    rows.append(row)
-save("regional_transitions.csv", rows)
-save("transition_rule_summary.csv", summary)
-save("transition_rule_audit.csv", audit)
-hs = []
-for h in ["loose", "strict"]:
-    base = D["B", "reference"]
-    alt = D["B", h]
-    pairs = [(a, b) for f in F for a, b in zip(base[f], alt[f])]
-    sh = [b[3] - a[3] for a, b in pairs if a[1] != None and b[1] != None]
-    changes = [f for f in F if order(base[f]) != order(alt[f])]
-    hs.append(
-        dict(
-            criterion=h,
-            n_status_changes=sum(a[0] != b[0] for a, b in pairs),
-            n_bracket_changes=sum(a[1:3] != b[1:3] for a, b in pairs),
-            n_joint_confirmed=len(sh),
-            median_interpolated_shift_hours=st.median(sh),
-            max_abs_interpolated_shift_hours=max(map(abs, sh)),
-            n_order_changes=len(changes),
-            n_all_zone_confirmation_changes=sum(
-                all(a[1] != None for a in base[f]) != all(b[1] != None for b in alt[f])
-                for f in F
-            ),
-            changed_order_fruits=";".join(changes),
+    z, p, o = map(pd.DataFrame, (zones, differences, orders))
+    allsum = []
+    for pair, gr in p.groupby("pair", sort=False):
+        eligible = gr.dropna(subset=["lag_h"])
+        q1, med, q3 = (
+            np.percentile(eligible.lag_h, [25, 50, 75])
+            if len(eligible)
+            else (np.nan,) * 3
         )
+        allsum.append(
+            dict(
+                setting=setting,
+                pair=pair,
+                nfruit=len(o),
+                nobs=len(d),
+                complete=o.category.eq("clear_order").sum(),
+                partial=o.category.eq("partial_order").sum(),
+                uncertain=o.category.eq("uncertain").sum(),
+                opposite=o.category.eq("opposite_or_mixed").sum(),
+                n=len(eligible),
+                earlier=(gr.lower_h > 0).sum(),
+                reverse=(gr.upper_h < 0).sum(),
+                touch=gr.status.eq("touching").sum(),
+                overlap=gr.status.eq("overlap").sum(),
+                over19=(gr.lower_h > 19).sum(),
+                Q1=q1,
+                median=med,
+                Q3=q3,
+                L=eligible.lower_h.median(),
+                U=eligible.upper_h.median(),
+                min=eligible.lag_h.min(),
+                max=eligible.lag_h.max(),
+            )
+        )
+    for q in z, p, o:
+        q["setting"] = setting
+    return z, p, o, pd.DataFrame(allsum)
+
+
+def scenario(data, updates, columns):
+    """Apply only observations with alternate pixel measurements, including missing RAF."""
+    other = data.copy()
+    if not updates.id.is_unique or not updates.id.isin(data.id).all():
+        raise ValueError("Invalid sensitivity observation keys")
+    use = other.id.isin(updates.id)
+    changed = updates.set_index("id").loc[other.loc[use, "id"]]
+    for target, source in columns.items():
+        other.loc[use, target] = changed[source].to_numpy()
+    return other
+
+
+def run(d, root, out):
+    h = read(root / "thresholds.csv")
+    e = read(root / "exclusions.csv")
+    shared = read(root / "unshared.csv")
+    if set(h.id) != set(d.id) or set(e.id) != set(d.loc[d.occlusion_reviewed, "id"]):
+        raise ValueError("Sensitivity observations disagree with the review flags")
+    alt = scenario(d, e, {k: k for k in ["raw_raf"] + ["C_" + z for z in ZONES]})
+
+    def other(source):
+        return scenario(d, h, {"C_" + z: source + "_G_" + z for z in ZONES})
+
+    unshared = scenario(d, shared, {"C_" + z: z + "_reduced" for z in ZONES})
+    groups = {
+        "reference": d,
+        "09:00": d[d.hour == 9],
+        "14:00": d[d.hour == 14],
+        "strict": other("strict"),
+        "loose": other("loose"),
+        "exclusion": alt,
+        "omit_edge": d[~d.touches_image_edge],
+        "pair_start": d,
+    }
+    groups["omit_shared"] = unshared
+    r = [summarize(v, k) for k, v in groups.items()]
+    allz, allp, allo, allr = [pd.concat(a, ignore_index=True) for a in zip(*r)]
+
+    def comp(z, p, o, s):
+        ref, _, oo, _ = r[0]
+        both = (z.status == "C") & (ref.status == "C")
+        # Refer to the same calendar time, even if a schedule starts later.
+        diff = ((z.estimate_time - ref.estimate_time).dt.total_seconds() / 3600)[both]
+        np.testing.assert_allclose(
+            diff,
+            (
+                (z["first"] - ref["first"]).dt.total_seconds() / 3600
+                + z.estimated_h
+                - ref.estimated_h
+            )[both],
+            atol=1e-7,
+            rtol=0,
+        )
+        changed = (z.status != ref.status) | (
+            (ref.lower_time != z.lower_time) | (ref.upper_time != z.upper_time)
+        ) & both
+        changed_class = o.category != oo.category
+        return dict(
+            setting=z.setting.iloc[0],
+            common=int(both.sum()),
+            status_diff=int((z.status != ref.status).sum()),
+            bracket_diff=int((changed & both).sum()),
+            any_diff=int(changed.sum()),
+            t_diff=int(abs(diff).gt(0.00001).sum()),
+            fruit_t_diff=z.loc[diff[abs(diff) > 0.00001].index, "fruit"].nunique(),
+            class_diff=int(changed_class.sum()),
+            retained_full=(
+                (o.category == "clear_order") & (oo.category == "clear_order")
+            ).sum(),
+            median_shift=diff.median(),
+            min_shift=diff.min(),
+            max_shift=diff.max(),
+        )
+
+    cc = pd.DataFrame([comp(*item) for item in r])
+
+    for table, stem in zip(
+        [allz, allp, allo, allr, cc],
+        ["crossings", "lags", "order", "summary", "changes"],
+    ):
+        save(table, out / ("sensitivity_" + stem + ".csv"))
+        if stem != "changes":
+            ref = table.loc[table.setting == "reference"].drop(columns="setting")
+            save(ref, out / ("regional_" + stem + ".csv"))
+    e["max_whole_pp"] = e[["erode_whole_pp", "dilate_whole_pp"]].abs().max(axis=1)
+    e["G_pct"] = 100 * d.set_index("id").loc[e.id, "raw_raf"].to_numpy()
+    e["after_exclusion_pct"] = 100 * e.raw_raf
+    e["pixels_removed"] = e.excluded_pixels
+    e["fruit"] = d.set_index("id").loc[e.id, "fruit"].to_numpy()
+    save(e, out / "occlusion.csv")
+    m = read(root / "perturbations.csv").merge(
+        d[["id", "fruit"]], on="id", validate="one_to_one"
     )
-save("hsv_timing.csv", hs)
+    checks = []
+    for setting in ["reference", "strict", "loose"]:
+        delta = 100 * (m[setting + "_G_apex"] - m[setting + "_G_calyx"])
+        med = delta.groupby(m.fruit).median()
+        checks.append(
+            dict(
+                setting=setting,
+                visits=len(m),
+                fruits=len(med),
+                positive_fruits=int((med > 0).sum()),
+                median_pp=med.median(),
+                rotation_pp=m.rotation_pp.median(),
+                erosion_pp=m.erosion_pp.median(),
+            )
+        )
+    save(pd.DataFrame(checks), out / "perturbation_summary.csv")

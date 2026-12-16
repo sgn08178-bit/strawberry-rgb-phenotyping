@@ -26,3 +26,17 @@ __pycache__/
 /figures/
 figure*.py
 *.svg
+
+.ruff_cache/
+*.npz.tmp
+*.parquet
+*.tsv
+*.h5
+*.doc
+*.pptx
+*.webp
+*.bmp
+*.gif
+*.mat
+*.tar*
+*.gz

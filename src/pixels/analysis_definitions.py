@@ -1,11 +1,11 @@
 """Same-hour intervals and stage definitions."""
 
 import numpy as np
-import pandas as pd
 
-STAGES = ["early", "middle", "late"]
-ZONES = ["apex", "middle", "calyx"]
-METRICS = {"area": "raw_projected_area_cm2", "volume": "raw_volume_approx_cm3"}
+STAGES = ["early", "intermediate", "late"]
+
+
+METRICS = {"area": "area_percent_max", "volume": "volume_percent_max"}
 
 
 def intervals(d, raf="raw_raf"):
@@ -18,10 +18,13 @@ def intervals(d, raf="raw_raf"):
     d["stage"] = np.searchsorted([0.1, 0.7], d[raf], side="right")
     for m, col in METRICS.items():
         d[m + "_change"] = d["next_" + col] - d[col]
+
         d[m + "_growth"] = d[m + "_change"] / d.lag_days
+
         d[m + "_relative_growth"] = 100 * np.expm1(
             np.log(d["next_" + col] / d[col]) / d.lag_days
         )
+
         d[m + "_midpoint"] = (d["next_" + col] + d[col]) / 2
     d["exclusion_reason"] = np.where(
         d.eligible_24h,
@@ -29,7 +32,7 @@ def intervals(d, raf="raw_raf"):
         np.where(
             d.next_timestamp.isna(),
             "no next same-hour observation",
-            "gap not exactly24h",
+            "gap not exactly 24 h",
         ),
     )
     return d
